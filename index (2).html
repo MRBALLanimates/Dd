@@ -1,0 +1,203 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Video to VR</title>
+<style>body{margin:0;background:#111;color:#eee;font:16px system-ui}#ui{position:fixed;top:12px;left:12px;right:12px;z-index:1;background:#222c;padding:12px;border-radius:10px;max-width:420px}</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+</head><body>
+<div id="ui"><p>Pick a short video. A still camera works best.</p>
+<input id="file" type="file" accept="video/*"><p id="status"></p></div>
+<script type="module">
+import * as THREE from 'three';
+import {VRButton} from 'three/addons/webxr/VRButton.js';
+import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
+
+const FPS=10, MAX=100, SIDE=384, PEOPLE=8;
+const $=id=>document.getElementById(id), say=t=>$('status').textContent=t;
+
+$('file').onchange=async e=>{
+  e.target.disabled=true;
+  try{ show(await process(e.target.files[0])); }
+  catch(err){ say('Error: '+err.message+' (reload to try again)'); console.error(err); }
+};
+
+async function process(file){
+  say('Loading AI models (first time takes a while)…');
+  const {pipeline,RawImage}=await import('https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.0.2');
+  const MP='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+  const {FilesetResolver,PoseLandmarker}=await import(MP+'/vision_bundle.mjs');
+  const poser=await PoseLandmarker.createFromOptions(await FilesetResolver.forVisionTasks(MP+'/wasm'),{
+    baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task'},
+    runningMode:'IMAGE',numPoses:PEOPLE,outputSegmentationMasks:true});
+  const gpu=!!(navigator.gpu && await navigator.gpu.requestAdapter());
+  const depthNet=await pipeline('depth-estimation','onnx-community/depth-anything-v2-small',
+    {device:gpu?'webgpu':'wasm',dtype:gpu?((await navigator.gpu.requestAdapter()).features.has('shader-f16')?'fp16':'fp32'):'q8'});
+
+  const v=document.createElement('video'); v.muted=true; v.playsInline=true; v.preload='auto';
+  v.src=URL.createObjectURL(file);
+  await new Promise((ok,no)=>{v.onloadeddata=ok; v.onerror=()=>no(new Error('Cannot read this video'));});
+  const s=SIDE/Math.max(v.videoWidth,v.videoHeight);
+  const W=Math.round(v.videoWidth*s), H=Math.round(v.videoHeight*s), N=W*H;
+  const cv=document.createElement('canvas'); cv.width=W; cv.height=H;
+  const ctx=cv.getContext('2d',{willReadFrequently:true});
+  const count=Math.max(1,Math.min(MAX,Math.floor(v.duration*FPS)));
+  const frames=[]; let tracks=[];
+
+  for(let k=0;k<count;k++){
+    say(`Processing frame ${k+1} of ${count}`);
+    await new Promise(ok=>{v.onseeked=ok; v.currentTime=k/FPS+.001;});
+    ctx.drawImage(v,0,0,W,H);
+    const color=ctx.getImageData(0,0,W,H).data;
+
+    const t=(await depthNet(RawImage.fromCanvas(cv))).predicted_depth;
+    const [dh,dw]=t.dims.slice(-2), depth=new Float32Array(N);
+    for(let y=0;y<H;y++) for(let x=0;x<W;x++)
+      depth[y*W+x]=t.data[Math.floor(y*dh/H)*dw+Math.floor(x*dw/W)];
+
+    // people: one mask each, matched to the previous position so IDs stay stable
+    const ids=new Uint8Array(N), res=poser.detect(cv), used=new Set();
+    for(const mask of res.segmentationMasks||[]){
+      const m=mask.getAsFloat32Array(), mw=mask.width, mh=mask.height, px=[];
+      let cx=0, cy=0;
+      for(let y=0;y<H;y++) for(let x=0;x<W;x++)
+        if(m[Math.floor(y*mh/H)*mw+Math.floor(x*mw/W)]>.5){px.push(y*W+x); cx+=x; cy+=y;}
+      if(px.length<50) continue;
+      cx/=px.length; cy/=px.length;
+      let best=null, bd=SIDE*.25;
+      for(const tr of tracks){const d=Math.hypot(tr.x-cx,tr.y-cy); if(!used.has(tr.id)&&d<bd){bd=d;best=tr;}}
+      if(!best){ if(tracks.length>=PEOPLE) continue; best={id:tracks.length+1}; tracks.push(best); }
+      best.x=cx; best.y=cy; used.add(best.id);
+      for(const i of px) ids[i]=best.id;
+    }
+    res.close();
+    t.dispose?.();
+    frames.push({color,depth,ids});
+  }
+
+  say('Building the 3D space…');
+  const med=a=>a.sort((p,q)=>p-q)[a.length>>1];
+  // reduce depth flicker: fit each frame to the first using the non-person pixels
+  const ref=frames[0];
+  for(const f of frames.slice(1)){
+    let n=0,sx=0,sy=0,xx=0,xy=0;
+    for(let i=0;i<N;i+=7) if(!f.ids[i]&&!ref.ids[i]){const x=f.depth[i],y=ref.depth[i]; n++;sx+=x;sy+=y;xx+=x*x;xy+=x*y;}
+    const a=(n*xy-sx*sy)/(n*xx-sx*sx), b=(sy-a*sx)/n;
+    if(n>100&&isFinite(a)) f.depth=f.depth.map(x=>a*x+b);
+  }
+  const sample=[]; for(const f of frames) for(let i=0;i<N;i+=97) sample.push(f.depth[i]);
+  sample.sort((a,b)=>a-b);
+  const lo=sample[Math.floor(sample.length*.01)], hi=sample[Math.floor(sample.length*.99)];
+  for(const f of frames){
+    f.geo=new Uint8Array(N*4);
+    for(let i=0;i<N;i++){
+      f.geo[i*4]=Math.max(0,Math.min(255,255*(f.depth[i]-lo)/(hi-lo+1e-6)));
+      f.geo[i*4+1]=f.ids[i];
+    }
+  }
+  // shape: smooth each person, round them into closed volumes, record bounding boxes
+  let prev=null;
+  for(const f of frames){
+    const {ids,geo}=f, raw=new Uint8Array(N);
+    for(let i=0;i<N;i++) raw[i]=geo[i*4];
+    const dist=new Float32Array(N);
+    for(let y=0;y<H;y++) for(let x=0;x<W;x++){
+      const i=y*W+x, p=ids[i]; if(!p) continue;
+      const edge=!x||!y||x==W-1||y==H-1||ids[i-1]!=p||ids[i+1]!=p||ids[i-W]!=p||ids[i+W]!=p;
+      dist[i]=edge?0:999;
+    }
+    const relax=(i,j,c)=>{if(dist[j]+c<dist[i]) dist[i]=dist[j]+c;};
+    for(let y=1;y<H-1;y++) for(let x=1;x<W-1;x++){const i=y*W+x; if(dist[i]){relax(i,i-1,1);relax(i,i-W,1);relax(i,i-W-1,1.4);relax(i,i-W+1,1.4);}}
+    for(let y=H-2;y>0;y--) for(let x=W-2;x>0;x--){const i=y*W+x; if(dist[i]){relax(i,i+1,1);relax(i,i+W,1);relax(i,i+W+1,1.4);relax(i,i+W-1,1.4);}}
+    f.boxes={};
+    for(let p=1;p<=tracks.length;p++){
+      const px=[]; let x0=W,y0=H,x1=0,y1=0,R=1;
+      for(let i=0;i<N;i++) if(ids[i]==p){const x=i%W,y=i/W|0; px.push(i);
+        x0=Math.min(x0,x);x1=Math.max(x1,x);y0=Math.min(y0,y);y1=Math.max(y1,y);R=Math.max(R,dist[i]);}
+      if(!px.length) continue;
+      f.boxes[p]=[x0/W,y0/H,(x1-x0+1)/W,(y1-y0+1)/H];
+      R=Math.min(R,(y1-y0)*.08+2);
+      const mid=med(px.map(i=>raw[i]));
+      for(const i of px){
+        const near=[i,i-1,i+1,i-W,i+W,i-W-1,i-W+1,i+W-1,i+W+1].filter(j=>ids[j]==p);
+        let d=med(near.map(j=>raw[j]));
+        d=Math.max(mid-30,Math.min(mid+30,d));          // remove spikes
+        if(prev&&prev.ids[i]==p&&Math.abs(prev.geo[i*4]-d)<12) d=.6*d+.4*prev.geo[i*4];  // less jitter
+        const e=Math.min(dist[i],R);
+        geo[i*4]=d; geo[i*4+2]=Math.min(255,8*Math.sqrt(e*(2*R-e)));
+      }
+    }
+    prev=f;
+  }
+  // background = median of every non-person pixel over time
+  const bgC=new Uint8ClampedArray(N*4), bgG=new Uint8Array(N*4), known=new Uint8Array(N);
+  const step=Math.ceil(frames.length/15), some=frames.filter((_,k)=>k%step==0);
+  for(let i=0;i<N;i++){
+    const open=some.filter(f=>!f.ids[i]); if(!open.length) continue;
+    for(let c=0;c<3;c++) bgC[i*4+c]=med(open.map(f=>f.color[i*4+c]));
+    bgG[i*4]=med(open.map(f=>f.geo[i*4])); known[i]=1;
+  }
+  // fill spots that were always hidden from their neighbours
+  let left=Array.from({length:N},(_,i)=>i).filter(i=>!known[i]);
+  while(left.length){
+    const fill=[];
+    for(const i of left){
+      const j=[i%W?i-1:-1, i%W<W-1?i+1:-1, i-W, i+W].find(j=>j>=0&&j<N&&known[j]);
+      if(j!==undefined) fill.push([i,j]);
+    }
+    if(!fill.length) break;
+    for(const [i,j] of fill){bgC.copyWithin(i*4,j*4,j*4+4); bgG[i*4]=bgG[j*4]; known[i]=1;}
+    left=left.filter(i=>!known[i]);
+  }
+  return {W,H,frames,bg:{color:bgC,geo:bgG},people:tracks.length};
+}
+
+function show({W,H,frames,bg,people}){
+  const renderer=new THREE.WebGLRenderer({antialias:true});
+  renderer.setSize(innerWidth,innerHeight); renderer.xr.enabled=true;
+  document.body.append(renderer.domElement,VRButton.createButton(renderer));
+  const scene=new THREE.Scene(), cam=new THREE.PerspectiveCamera(70,innerWidth/innerHeight,.05,50);
+  cam.position.set(0,1.5,.5);
+  const orbit=new OrbitControls(cam,renderer.domElement); orbit.target.set(0,1.5,-2.5); orbit.update();
+  addEventListener('resize',()=>{cam.aspect=innerWidth/innerHeight; cam.updateProjectionMatrix(); renderer.setSize(innerWidth,innerHeight);});
+  const tan=Math.tan(Math.PI/6), big=Math.max(W,H);
+  const tex=(data,filter)=>{const t=new THREE.DataTexture(new Uint8Array(data.buffer),W,H);
+    t.magFilter=t.minFilter=filter; t.needsUpdate=true; return t;};
+  const load=f=>({color:tex(f.color,THREE.LinearFilter),geo:tex(f.geo,THREE.NearestFilter)});
+  const vertexShader=`uniform sampler2D geoMap; uniform float id,side,pix; uniform vec2 tanFov; uniform vec4 box;
+  varying vec2 vUv; varying float ok;
+  void main(){ vUv=box.xy+vec2(uv.x,1.-uv.y)*box.zw; vec4 t=texture2D(geoMap,vUv);
+    ok=abs(t.g*255.-id)<.5?1.:0.; float z=1./(.12+.55*t.r);
+    z+=side*t.b*255./8.*pix*z;
+    vec3 p=vec3(vec2(vUv.x-.5,.5-vUv.y)*2.*tanFov/(.12+.55*t.r),-z);
+    gl_Position=projectionMatrix*modelViewMatrix*vec4(p,1.); }`;
+  const fragmentShader=`uniform sampler2D colorMap; uniform float shade; varying vec2 vUv; varying float ok;
+  void main(){ if(ok<.999) discard; gl_FragColor=vec4(texture2D(colorMap,vUv).rgb*shade,1.); }`;
+  const whole=new THREE.PlaneGeometry(1,1,Math.round(W/2),Math.round(H/2));
+  const body=new THREE.PlaneGeometry(1,1,95,159);
+  const model=(plane,id,side,shade,t)=>{
+    const mat=new THREE.ShaderMaterial({vertexShader,fragmentShader,side:THREE.DoubleSide,uniforms:{
+      id:{value:id},side:{value:side},pix:{value:2*tan/big},box:{value:new THREE.Vector4(0,0,1,1)},
+      shade:{value:shade},tanFov:{value:new THREE.Vector2(tan*W/big,tan*H/big)},
+      colorMap:{value:t.color},geoMap:{value:t.geo}}});
+    const mesh=new THREE.Mesh(plane,mat); mesh.position.y=1.5; mesh.frustumCulled=false; scene.add(mesh);
+    return mesh;
+  };
+  model(whole,0,0,1,load(bg));
+  const anim=frames.map(f=>({...load(f),boxes:f.boxes})), parts=[];
+  for(const f of anim){renderer.initTexture(f.color); renderer.initTexture(f.geo);}
+  for(let p=1;p<=people;p++) for(const [side,shade] of [[-.3,1],[1.7,.65]])
+    parts.push({p,mesh:model(body,p,side,shade,anim[0])});
+  renderer.xr.setFoveation(1);
+  let last=-1;
+  renderer.setAnimationLoop(t=>{
+    const k=Math.floor(t/1000*FPS)%anim.length;
+    if(k!==last){ last=k; const f=anim[k];
+      for(const {p,mesh} of parts){
+        const u=mesh.material.uniforms, b=f.boxes[p];
+        mesh.visible=!!b; if(!b) continue;
+        u.box.value.set(...b); u.colorMap.value=f.color; u.geoMap.value=f.geo;
+      }
+    }
+    renderer.render(scene,cam);
+  });
+  say(`Ready: ${people} tracked, ${frames.length} frames. Drag to look around, or tap Enter VR.`);
+}
+</script></body></html>
